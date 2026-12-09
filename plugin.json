@@ -1,0 +1,14 @@
+{
+  "id": "t3x-context-carbon-copy",
+  "apiVersion": 8,
+  "name": "Context Carbon Copy",
+  "version": "1.0.0",
+  "description": "Before a thread compacts, automatically generates an exhaustive continuity summary once idle, replaces it with a fresh carbon copy brought fully up to speed, and holds work until you address it.",
+  "author": "vjsworld",
+  "repository": "https://github.com/vjsworld/t3x-context-carbon-copy",
+  "permissions": ["ui", "agent", "system", "t3-internals"],
+  "entries": {
+    "web": ["web.js"],
+    "styles": ["styles.css"]
+  }
+}

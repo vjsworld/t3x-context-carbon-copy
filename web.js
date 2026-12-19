@@ -449,30 +449,127 @@ host.storage.subscribe("disabledThreads", (v) => { state.disabledThreads = norma
 host.storage.subscribe("compactionCounts", (v) => { state.compactionCounts = normalizeNumMap(v); notifyUi(); });
 host.storage.subscribe("history", (v) => { state.history = normalizeArray(v); notifyUi(); });
 
-// ---------- T3 Internals Bridge (Thread Commands + Thread Detail Reader) ----------
+// ---------- Version-Agnostic T3 Internals Bridge (works across 0.1.14 / 0.1.15 / 0.1.16+) ----------
 
-let t3BridgePromise = null;
+let t3RuntimePromise = null;
+
+function collectCandidateModuleUrls() {
+  const urls = [];
+  const seen = new Set();
+  const add = (u) => {
+    if (typeof u === "string" && u && !seen.has(u)) {
+      seen.add(u);
+      urls.push(u);
+    }
+  };
+  try {
+    const entries = typeof performance !== "undefined" ? performance.getEntriesByType?.("resource") || [] : [];
+    const priority = [];
+    const secondary = [];
+    for (const e of entries) {
+      const name = e?.name;
+      if (typeof name !== "string" || !name.includes("/assets/") || !name.endsWith(".js")) continue;
+      const base = name.split("/").pop() || "";
+      if (/^(diffRendering|collapsible|ChatView|ThreadRouteView|button|issuePresentation|presentation|index|ServerUpdateAction)-/.test(base)) {
+        priority.push(name);
+      } else if (!/worker|shiki|katex|mermaid|xlsx|pdf|office|highlight|lang|zh-|en-|font/i.test(base)) {
+        secondary.push(name);
+      }
+    }
+    for (const u of priority) add(u);
+    for (const u of secondary.slice(0, 25)) add(u);
+  } catch {}
+  for (const [prefix, file] of [
+    ["diffRendering", "diffRendering-C4CKImKg.js"],
+    ["collapsible", "collapsible-W_gtMjcM.js"],
+    ["button", "button-Dbe1jNP_.js"],
+    ["issuePresentation", "issuePresentation-B5GmOMfm.js"],
+    ["presentation", "presentation-q1oCasyZ.js"],
+  ]) {
+    add(resolveT3AssetUrl(prefix, file));
+  }
+  return urls;
+}
+
+function inspectLoadedModule(mod, found) {
+  if (!mod || typeof mod !== "object") return;
+  for (const val of Object.values(mod)) {
+    if (!val) continue;
+    if (typeof val === "object") {
+      if (
+        !found.registry &&
+        typeof val.get === "function" &&
+        typeof val.set === "function" &&
+        typeof val.subscribe === "function" &&
+        typeof val.refresh === "function" &&
+        typeof val.mount === "function"
+      ) {
+        found.registry = val;
+      }
+      if (
+        !found.threadCommands &&
+        val.startTurn &&
+        val.startTurn.label === "environment-data:commands:thread:start-turn"
+      ) {
+        found.threadCommands = val;
+      }
+      if (!found.nativeApi && val.contextMenu && typeof val.contextMenu.show === "function") {
+        found.nativeApi = val;
+      }
+    } else if (typeof val === "function") {
+      if (!found.runCommand) {
+        try {
+          const src = Function.prototype.toString.call(val);
+          if (src.length < 240 && /\.run\([^)]+\)/.test(src) && src.includes(".label")) {
+            found.runCommand = val;
+          }
+        } catch {}
+      }
+      if (!found.nativeApi) {
+        try {
+          const src = Function.prototype.toString.call(val);
+          if (src.length < 200 && src.includes("Local API not found")) {
+            const cand = val();
+            if (cand?.contextMenu && typeof cand.contextMenu.show === "function") {
+              found.nativeApi = cand;
+            }
+          }
+        } catch {}
+      }
+    }
+  }
+}
+
+async function discoverT3Runtime() {
+  if (t3RuntimePromise) return t3RuntimePromise;
+  const p = (async () => {
+    const found = { registry: null, runCommand: null, threadCommands: null, nativeApi: null };
+    for (const url of collectCandidateModuleUrls()) {
+      let mod;
+      try { mod = await import(url); } catch { continue; }
+      inspectLoadedModule(mod, found);
+      if (found.registry && found.runCommand && found.threadCommands && found.nativeApi) break;
+    }
+    return found;
+  })();
+  t3RuntimePromise = p;
+  const res = await p;
+  if (!res.registry || !res.runCommand || !res.threadCommands) {
+    if (t3RuntimePromise === p) t3RuntimePromise = null;
+  }
+  return res;
+}
 
 async function getT3Bridge() {
-  if (t3BridgePromise) return t3BridgePromise;
-  t3BridgePromise = (async () => {
-    try {
-      const [btnMod, ipMod] = await Promise.all([
-        import(resolveT3AssetUrl("button", "button-Dbe1jNP_.js")),
-        import(resolveT3AssetUrl("issuePresentation", "issuePresentation-B5GmOMfm.js")),
-      ]);
-      const registry = btnMod?.Vd;
-      const runCommand = btnMod?.Ip;
-      const threadCommands = ipMod?.df;
-      if (registry && typeof runCommand === "function" && threadCommands?.startTurn) {
-        return { registry, runCommand, threadCommands };
-      }
-    } catch (err) {
-      console.warn("[t3x-context-carbon-copy] T3 thread command bridge unavailable:", err?.message ?? err);
+  try {
+    const rt = await discoverT3Runtime();
+    if (rt.registry && typeof rt.runCommand === "function" && rt.threadCommands?.startTurn) {
+      return { registry: rt.registry, runCommand: rt.runCommand, threadCommands: rt.threadCommands };
     }
-    return null;
-  })();
-  return t3BridgePromise;
+  } catch (err) {
+    console.warn("[t3x-context-carbon-copy] T3 thread command bridge unavailable:", err?.message ?? err);
+  }
+  return null;
 }
 
 function extractOptionData(result) {
@@ -1199,10 +1296,9 @@ if (typeof document !== "undefined" && typeof document.addEventListener === "fun
 
 (async function hookNativeContextMenu() {
   try {
-    const presUrl = resolveT3AssetUrl("presentation", "presentation-q1oCasyZ.js");
-    const mod = await import(presUrl);
+    const rt = await discoverT3Runtime();
     if (disposed) return;
-    const api = typeof mod?.L === "function" ? mod.L() : null;
+    const api = rt?.nativeApi || null;
     if (!api?.contextMenu || typeof api.contextMenu.show !== "function") return;
     const origShow = api.contextMenu.show;
     const wrappedShow = async function (items, position, extra) {
@@ -2048,6 +2144,7 @@ if (typeof host.__onTestExport === "function") {
     recordCompletedCompaction,
     setPref,
     saveHandoffRecord,
+    inspectLoadedModule,
   });
 }
 
